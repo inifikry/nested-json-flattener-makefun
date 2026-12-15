@@ -1,114 +1,83 @@
-import { readFileSync, readdirSync, mkdirSync, openSync, writeSync, closeSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-const files = readdirSync(inDir);
-let inName = files[0];
-for (let i = 0; i < files.length; i++) {
-  if (files[i].endsWith('.in')) { inName = files[i]; break; }
+const needsQuote = /[",\n\r]/;
+
+function csvField(s) {
+  if (!needsQuote.test(s)) return s;
+  return '"' + s.replaceAll('"', '""') + '"';
 }
-const outName = inName.endsWith('.in') ? inName.slice(0, -3) + '.out' : inName + '.out';
 
-const rows = JSON.parse(readFileSync(inDir + '/' + inName, 'utf8'));
+function cellText(v) {
+  const t = typeof v;
+  if (t === 'string') return csvField(v);
+  if (v === null) return '';
+  if (t === 'object') return csvField(JSON.stringify(v)); // array
+  return String(v); // number or boolean, same text as JSON.stringify
+}
 
-// Column registry: dotted name -> column index. Null-prototype so keys
-// like __proto__ and constructor are ordinary names.
-const colIdx = Object.create(null);
+const file = readdirSync(inDir).find((f) => f.endsWith('.in'));
+const rows = JSON.parse(readFileSync(join(inDir, file), 'utf8'));
+
+// Each column gets a provisional index when first seen, so a row's entries
+// hold small integers instead of names; after sorting, one integer remap
+// array translates provisional indexes to final column positions. The
+// null-prototype object keeps keys like __proto__ and constructor safe.
+const colOf = Object.create(null);
 const names = [];
-const allPairs = [];
+const flatRows = [];
 
-const NEEDS_QUOTE = /[",\n\r]/;
-
-function esc(s) {
-  if (NEEDS_QUOTE.test(s)) return '"' + s.replaceAll('"', '""') + '"';
-  return s;
-}
-
-// A trie of key paths, so flattening a row never builds dotted strings:
-// each node caches its full column name and (once known) column index.
-// A dotted key {"a.b":1} and a nested path {"a":{"b":2}} are different
-// trie nodes whose names collide in colIdx, so they share one column.
-function newNode(name) {
-  return { c: Object.create(null), idx: -1, name };
-}
-const root = newNode('');
-
-function leafIdx(node) {
-  let idx = colIdx[node.name];
-  if (idx === undefined) {
-    idx = names.length;
-    colIdx[node.name] = idx;
-    names.push(node.name);
-  }
-  node.idx = idx;
-  return idx;
-}
-
-function walk(obj, node, pairs) {
-  const children = node.c;
-  for (const key in obj) {
+function walk(obj, prefix, entries) {
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const name = prefix === '' ? key : prefix + '.' + key;
     const v = obj[key];
-    let child = children[key];
-    if (child === undefined) {
-      child = newNode(node.name === '' ? key : node.name + '.' + key);
-      children[key] = child;
-    }
-    if (v !== null && typeof v === 'object') {
-      if (Array.isArray(v)) {
-        const s = JSON.stringify(v);
-        // Two or more items always put a comma in the JSON text.
-        const cell = v.length >= 2 ? '"' + s.replaceAll('"', '""') + '"' : esc(s);
-        pairs.push(child.idx >= 0 ? child.idx : leafIdx(child), cell);
-      } else {
-        walk(v, child, pairs);
-      }
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      walk(v, name, entries);
     } else {
-      let cell;
-      if (v === null) cell = '';
-      else if (typeof v === 'string') cell = esc(v);
-      else cell = String(v);
-      pairs.push(child.idx >= 0 ? child.idx : leafIdx(child), cell);
+      let idx = colOf[name];
+      if (idx === undefined) {
+        idx = names.length;
+        colOf[name] = idx;
+        names.push(name);
+      }
+      entries.push(idx, cellText(v));
     }
   }
 }
 
 for (let r = 0; r < rows.length; r++) {
-  const pairs = [];
-  walk(rows[r], root, pairs);
-  allPairs.push(pairs);
+  const entries = [];
+  walk(rows[r], '', entries);
+  flatRows.push(entries);
 }
 
-// Default sort is UTF-16 code-unit order, exactly as required.
-const sorted = names.slice().sort();
-const ncols = sorted.length;
-const rank = new Int32Array(ncols);
-for (let i = 0; i < ncols; i++) rank[colIdx[sorted[i]]] = i;
-
-let fd;
-try {
-  fd = openSync(outDir + '/' + outName, 'w');
-} catch (e) {
-  if (e.code !== 'ENOENT') throw e;
-  mkdirSync(outDir, { recursive: true });
-  fd = openSync(outDir + '/' + outName, 'w');
+// Sort provisional indexes by their names in default string order
+// (UTF-16 code units), exactly as names.sort() would order the names.
+const order = names.map((_, i) => i);
+order.sort((a, b) => (names[a] < names[b] ? -1 : names[a] > names[b] ? 1 : 0));
+const remap = new Int32Array(names.length);
+const header = new Array(names.length);
+for (let i = 0; i < order.length; i++) {
+  remap[order[i]] = i;
+  header[i] = csvField(names[order[i]]);
 }
 
-let buf = '';
-for (let i = 0; i < ncols; i++) {
-  if (i > 0) buf += ',';
-  buf += esc(sorted[i]);
+const nCols = names.length;
+const parts = new Array(flatRows.length + 1);
+parts[0] = header.join(',');
+for (let r = 0; r < flatRows.length; r++) {
+  const cells = new Array(nCols).fill('');
+  const entries = flatRows[r];
+  for (let i = 0; i < entries.length; i += 2) {
+    cells[remap[entries[i]]] = entries[i + 1];
+  }
+  parts[r + 1] = cells.join(',');
 }
-buf += '\n';
 
-// One reusable row array: join renders holes as empty cells.
-const cells = new Array(ncols);
-for (let r = 0; r < allPairs.length; r++) {
-  const pairs = allPairs[r];
-  for (let i = 0; i < pairs.length; i += 2) cells[rank[pairs[i]]] = pairs[i + 1];
-  buf += cells.join(',') + '\n';
-  for (let i = 0; i < pairs.length; i += 2) cells[rank[pairs[i]]] = undefined;
-  if (buf.length > 1048576) { writeSync(fd, buf); buf = ''; }
-}
-if (buf.length > 0) writeSync(fd, buf);
-closeSync(fd);
+mkdirSync(outDir, { recursive: true });
+writeFileSync(join(outDir, file.slice(0, -3) + '.out'), parts.join('\n') + '\n');
